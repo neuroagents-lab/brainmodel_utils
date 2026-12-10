@@ -60,10 +60,8 @@ the selected source when two training correlations are nearly tied.
 
 For large populations, fit in target blocks and pass the same
 `prepare_source_halves(source, num_bootstrap_iters=N)` result as `prepared_source`
-on every call with that source and draw configuration. For the zebrafish example,
-the archived passive glial ceiling was 1.0195735860 and the independent
-recomputation was 1.0196620282. The [reproduction instructions and result provenance](https://github.com/neuroagents-lab/neuroai-turing-test/blob/main/code/README.md)
-give the data version, splits, and run settings.
+on every call with that source and draw configuration. Import
+`prepare_source_halves` from `brainmodel_utils.metrics.consistency`.
 
 We support a range of standard map types (listed [here](https://github.com/neuroagents-lab/brainmodel_utils/blob/main/brainmodel_utils/neural_mappers/__init__.py)), from no mapping (`IdentityNeuralMap`) used for RSA (implemented [here](https://github.com/neuroagents-lab/brainmodel_utils/blob/main/brainmodel_utils/metrics/utils.py#L86-L89)), to 1-to-1 simple correlation-based mapping of units from source to target (`PercentileNeuralMap`), Partial Least Squares (`PLSNeuralMap`), and the [`scikit-learn`](https://scikit-learn.org/) mapping functions like Ridge/Lasso/ElasticNet (`SKLinearNeuralMap`).
 
