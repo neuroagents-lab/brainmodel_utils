@@ -1,4 +1,5 @@
 from . import neural_map_base as nm
+from brainmodel_utils.core.device import resolve_device
 
 __all__ = ["IdentityNeuralMap"]
 
@@ -10,11 +11,12 @@ class IdentityNeuralMap(nm.NeuralMapBase):
     only makes sense for source to source.
     """
 
-    def __init__(self):
+    def __init__(self, device="auto"):
         # Identity map only works for RSA metric. It doesn't make sense to use
         # the correlation score function since number of sources could be different
         # from the number of targets.
         super(IdentityNeuralMap, self).__init__(score_func="rsa")
+        self.device = resolve_device(device)
 
     def fit(self, X, Y):
         # Don't need to do any fitting

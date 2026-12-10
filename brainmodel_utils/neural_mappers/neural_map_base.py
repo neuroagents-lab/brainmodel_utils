@@ -1,6 +1,6 @@
 import numpy as np
 
-from scipy.stats import pearsonr
+from brainmodel_utils.metrics.utils import column_correlation
 
 __all__ = ["NeuralMapBase"]
 
@@ -34,20 +34,12 @@ class NeuralMapBase:
             Y_pred : (numpy.ndarray) (n_samples, n_targets) for predictions.
 
         Output:
-            score  : (float) Pearson correlation across targets
+            scores : (numpy.ndarray) Pearson correlations for the target units
         """
         assert Y.ndim == Y_pred.ndim == 2
         assert Y.shape == Y_pred.shape
 
-        corrs = np.zeros((Y.shape[1],)) + np.NaN
-        for i in range(Y.shape[1]):
-            if np.isnan(Y_pred[:, i]).sum() == 0:
-                _corr = pearsonr(Y[:, i], Y_pred[:, i])[0]
-            else:
-                _corr = np.NaN
-            corrs[i] = _corr
-
-        return corrs
+        return column_correlation(Y, Y_pred, device=getattr(self, "device", "cpu")).astype(float)
 
     def _negemd_score(self, Y, Y_pred, M):
         """
@@ -67,12 +59,12 @@ class NeuralMapBase:
         assert Y.ndim == Y_pred.ndim == 2
         assert Y.shape == Y_pred.shape
 
-        corrs = np.zeros((Y.shape[1],)) + np.NaN
+        corrs = np.full(Y.shape[1], np.nan)
         for i in range(Y.shape[1]):
             if np.isnan(Y_pred[:, i]).sum() == 0:
                 _corr = negemd(x=Y[:, i], y=Y_pred[:, i], M=M)
             else:
-                _corr = np.NaN
+                _corr = np.nan
             corrs[i] = _corr
 
         return corrs

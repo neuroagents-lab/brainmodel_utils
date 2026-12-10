@@ -2,6 +2,7 @@ import numpy as np
 
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.model_selection import KFold
+from brainmodel_utils.core.device import resolve_device
 
 from . import neural_map_base as nm
 
@@ -14,9 +15,11 @@ class PLSNeuralMap(nm.NeuralMapBase):
     """
 
     def __init__(
-        self, n_components=None, scale=False, fit_per_target_unit=False, verbose=False
+        self, n_components=None, scale=False, fit_per_target_unit=False, verbose=False,
+        device="auto",
     ):
         super(PLSNeuralMap, self).__init__()
+        self.device = resolve_device(device)
         self._n_components = n_components
         self._scale = scale
         self._pls = None
@@ -44,7 +47,7 @@ class PLSNeuralMap(nm.NeuralMapBase):
             # fit a separate PLS mapping per target neuron
             self._pls = list()
             for i in range(self._n_targets):
-                self._pls.append(self._fit(X, Y[:, i], fit_kwargs))
+                self._pls.append(self._fit(X, Y[:, i:i + 1], fit_kwargs))
 
             # if pls failed for every target neuron then we say it failed altogether
             if all(curr_pls is None for curr_pls in self._pls):

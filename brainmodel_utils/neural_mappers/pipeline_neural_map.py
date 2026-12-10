@@ -3,17 +3,20 @@ from . import neural_map_base as nm
 from .utils import map_from_str
 from collections import OrderedDict
 from sklearn.decomposition import FactorAnalysis
+from brainmodel_utils.core.device import resolve_device
 
 __all__ = ["PipelineNeuralMap"]
 
 
 class PipelineNeuralMap(nm.NeuralMapBase):
-    def __init__(self, map_type=None, map_kwargs={}, factor_kwargs=None):
+    def __init__(self, map_type=None, map_kwargs=None, factor_kwargs=None, device="auto"):
         assert map_type is not None
         self._map_type = map_type
-        self._map_kwargs = map_kwargs
+        self._map_kwargs = {} if map_kwargs is None else dict(map_kwargs)
         self._factor_kwargs = factor_kwargs
         self._map_func = map_from_str(map_type)
+        self.device = resolve_device(self._map_kwargs.get("device", device))
+        self._map_kwargs["device"] = self.device
         self.map = None
         self.first_map = None
 
@@ -37,9 +40,10 @@ class PipelineNeuralMap(nm.NeuralMapBase):
         else:
             return self.map.score(Y, Y_pred)
 
-    def fit(self, X, Y, first_X=None):
+    def fit(self, X, Y, first_X=None, *, source_cache=None):
         assert not isinstance(X, dict)
         X_in = X
+        self.first_map = None
 
         if self._factor_kwargs is not None:
             self.factor_transform = FactorAnalysis(
@@ -54,7 +58,6 @@ class PipelineNeuralMap(nm.NeuralMapBase):
 
         if isinstance(Y, dict):
             self.map = OrderedDict()
-            self.first_map = OrderedDict()
             self._fitted = True
             for spec_name, spec_resp in Y.items():
                 self.map[spec_name] = self._map_func(**self._map_kwargs)
@@ -65,7 +68,8 @@ class PipelineNeuralMap(nm.NeuralMapBase):
                     )
         else:
             self.map = self._map_func(**self._map_kwargs)
-            self.map.fit(X_in, Y)
+            fit_kwargs = {"source_cache": source_cache} if source_cache is not None else {}
+            self.map.fit(X_in, Y, **fit_kwargs)
             self._fitted = self.map._fitted
 
     def predict(self, X):

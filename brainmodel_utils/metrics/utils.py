@@ -1,9 +1,11 @@
 import numpy as np
 import xarray as xr
-from scipy.stats import pearsonr, spearmanr
+from scipy.stats import pearsonr, spearmanr, rankdata
 from functools import partial
 from collections import defaultdict
 from scipy.stats import sem
+
+from brainmodel_utils.core.device import cuda_context
 
 
 def upper_tri(X):
@@ -92,6 +94,60 @@ def str_to_metric_func(name):
     return metric_func
 
 
+def _pearson(X, Y, xp):
+    if X.shape[0] == 2:
+        dx, dy = X[1] - X[0], Y[1] - Y[0]
+        undefined = (dx == 0) | (dy == 0) | xp.isnan(dx) | xp.isnan(dy)
+        return xp.where(undefined, float("nan"), xp.sign(dx) * xp.sign(dy))
+
+    def normalize(a):
+        centered = a - a.mean(axis=0)
+        max_abs = xp.amax(xp.abs(centered), axis=0)
+        norm = max_abs * xp.linalg.norm(centered / max_abs, axis=0)
+        return centered / norm
+
+    return xp.clip((normalize(X) * normalize(Y)).sum(axis=0), -1.0, 1.0)
+
+
+def column_correlation(X, Y, metric="pearsonr", device="cpu"):
+    """Pearson or Spearman correlation for corresponding columns (or vectors)."""
+    X, Y = np.asarray(X), np.asarray(Y)
+    if X.shape != Y.shape:
+        raise ValueError("Correlation inputs must have the same shape.")
+    if metric == "spearmanr":
+        if X.shape[0] < 2:
+            return np.full(X.shape[1:], np.nan)[()]
+        # The reference ranks ties on CPU, including ties in an RSA matrix.
+        def ranks(values):
+            result = rankdata(values, axis=0)
+            return np.where(np.isnan(values).any(axis=0), np.nan, result)
+
+        X, Y = ranks(X), ranks(Y)
+    elif metric != "pearsonr":
+        raise ValueError(f"Unsupported correlation metric: {metric}")
+    if X.shape[0] < 2:
+        raise ValueError("Correlation inputs must have at least two samples.")
+
+    dtype = np.result_type(X.dtype, Y.dtype)
+    if dtype.kind == "c":
+        raise ValueError("Complex correlations are not supported.")
+    if dtype.kind in "biu":
+        dtype = np.dtype(np.float64)
+    X, Y = X.astype(dtype, copy=False), Y.astype(dtype, copy=False)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        if device == "cuda" and dtype in (np.float16, np.float32, np.float64):
+            with cuda_context() as torch:
+                arrays = [torch.as_tensor(np.ascontiguousarray(a), device=device) for a in (X, Y)]
+                result = _pearson(*arrays, torch).cpu().numpy()
+            # Recover the reference decision at the singularity of Spearman–Brown.
+            near_minus_one = result <= -1 + 8 * np.finfo(dtype).eps
+            if np.any(near_minus_one):
+                result[..., near_minus_one] = _pearson(X[..., near_minus_one], Y[..., near_minus_one], np)
+        else:
+            result = _pearson(X, Y, np)
+    return result[()] if X.ndim == 1 else result
+
+
 def concat_dict_sp(
     results_arr,
     partition_names=["train", "test"],
@@ -119,15 +175,16 @@ def concat_dict_sp(
             if xarray_target is not None:
                 assert xarray_dims is not None
                 assert isinstance(xarray_dims, list)
-                # the main thing that is in common are the units in the last dimension for regression,
-                # so we add that metadata from the original target xarray
-                assert xarray_dims[-1] == "units"
-                assert xarray_target.shape[-1] == len(xarray_target.units)
-                assert metric_value_concat.shape[-1] == xarray_target.shape[-1]
+                # RSA has one value per split. Regression retains the target-unit labels.
+                coords = None
+                if xarray_dims[-1] == "units":
+                    assert xarray_target.shape[-1] == len(xarray_target.units)
+                    assert metric_value_concat.shape[-1] == xarray_target.shape[-1]
+                    coords = xarray_target.units.coords
                 metric_value_concat = xr.DataArray(
                     metric_value_concat,
                     dims=xarray_dims,
-                    coords=xarray_target.units.coords,
+                    coords=coords,
                 )
 
             if agg_func is not None:
@@ -137,16 +194,22 @@ def concat_dict_sp(
     return results_dict
 
 
-def generic_trial_avg(source, trial_dim="trials", trial_axis=0):
+def generic_trial_avg(source, trial_dim="trials", trial_axis=0, *, indices=None, chunk_size=None):
     assert source.ndim == 3
     if isinstance(source, xr.DataArray):
-        X = source.mean(dim=trial_dim, skipna=True)
+        X = (source if indices is None else source[indices]).mean(dim=trial_dim, skipna=True)
+    elif chunk_size is not None and trial_axis == 0 and source.shape[-1] > chunk_size:
+        X = np.concatenate([
+            generic_trial_avg(source[..., start:start + chunk_size], indices=indices)
+            for start in range(0, source.shape[-1], chunk_size)
+        ], axis=-1)
     else:
-        X = np.nanmean(source, axis=trial_axis)
+        trials = source if indices is None else np.take(source, indices, axis=trial_axis)
+        X = np.nanmean(trials, axis=trial_axis)
     return X
 
 
-def get_splithalves(M, seed):
+def get_splithalves(M, seed, *, chunk_size=None):
     if M.ndim == 2:
         # model features are deterministic
         return M, M
@@ -159,7 +222,7 @@ def get_splithalves(M, seed):
         sphf_n_rep = n_rep // 2
         ri1 = ri[:sphf_n_rep]
         ri2 = ri[sphf_n_rep:]
-        return generic_trial_avg(M[ri1]), generic_trial_avg(M[ri2])
+        return tuple(generic_trial_avg(M, indices=ri, chunk_size=chunk_size) for ri in (ri1, ri2))
 
 
 def template_pad_trials(template, pad_num_trials):

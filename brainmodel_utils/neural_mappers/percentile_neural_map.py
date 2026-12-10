@@ -1,16 +1,59 @@
 import numpy as np
 import sklearn.linear_model as lm
 
+from brainmodel_utils.core.device import array_context, resolve_device
 from . import neural_map_base as nm
 
 __all__ = ["PercentileNeuralMap"]
 
 
+def _normalize(values):
+    centered = values - values.mean(axis=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return centered / np.linalg.norm(centered, axis=0)
+
+
+def _best_sources(source, target, chunk_size, xp):
+    """Find each target's first signed maximum across bounded source blocks."""
+    n_source = source.shape[1]
+    best = selected = None
+    for start in range(0, n_source, chunk_size):
+        block = source[:, start:start + chunk_size]
+        # Keep the multiplication shape constant for identical columns appearing
+        # in both full blocks and the final partial block.
+        if block.shape[1] < chunk_size:
+            if xp is np:
+                block = np.pad(block, ((0, 0), (0, chunk_size - block.shape[1])),
+                               constant_values=np.nan)
+            else:
+                block = xp.nn.functional.pad(block, (0, chunk_size - block.shape[1]),
+                                             value=float("nan"))
+        correlations = target.T @ block
+        if xp is np:
+            correlations[np.isnan(correlations)] = -np.inf
+            indices = correlations.argmax(axis=1)
+            values = np.take_along_axis(correlations, indices[:, None], axis=1)[:, 0]
+        else:
+            correlations.nan_to_num_(nan=-np.inf, neginf=-np.inf, posinf=np.inf)
+            values, indices = correlations.max(dim=1)
+        if best is None:
+            best, selected = values, start + indices
+        else:
+            better = values > best
+            best = xp.where(better, values, best)
+            selected = xp.where(better, start + indices, selected)
+    # Match the percentile mapper's rank-order fallback for wholly invalid columns.
+    return xp.where(best == -np.inf, n_source - 1, selected)
+
+
 class PercentileNeuralMap(nm.NeuralMapBase):
-    """
-    This is the implementation for performing a percentile based fitting procedure
-    between source and target. Here we select the top percentile neuron(s) that best match with
-    each individual target. Default is 100th percentile (e.g. one-to-one) and correlation as the metric.
+    """Select source units by signed training correlation for each target unit.
+
+    Percentile 100 with ``identity=True`` predicts with the single best source.
+    Other percentiles fit the requested sklearn regressor to each selected set.
+    ``device`` selects NumPy (``cpu``) or optional PyTorch (``cuda``) for the
+    correlation search. ``auto`` uses CUDA when available. Target chunks, and
+    source chunks for identity mapping, bound the working correlation matrices.
     """
 
     def __init__(
@@ -18,154 +61,106 @@ class PercentileNeuralMap(nm.NeuralMapBase):
         percentile=100,
         identity=True,
         regression_type="Ridge",
-        regression_kwargs={},
+        regression_kwargs=None,
         weights_save_nm=None,
+        device="auto",
+        source_chunk_size=None,
+        target_chunk_size=1024,
     ):
-        super(PercentileNeuralMap, self).__init__()
-        # Size of subset of source features that correlate well with targets.
-        # Default is 100th percentile, meaning only select the best source
-        # feature.
+        super().__init__()
+        assert not identity or percentile == 100, "Identity mapping requires percentile=100."
+        for size in (source_chunk_size, target_chunk_size):
+            if size is not None and (not isinstance(size, (int, np.integer)) or size < 1):
+                raise ValueError("Chunk sizes must be positive integers.")
         self._regression_type = regression_type
-        self._regression_kwargs = regression_kwargs
+        self._regression_kwargs = {} if regression_kwargs is None else regression_kwargs
         self._percentile = percentile
         self._identity = identity
-        if self._identity:
-            assert (
-                self._percentile == 100
-            ), f"Cannot use identity mapping if percentile != 100."
-        self._corrs = None
-        self._mappers = None
         self._weights_save_nm = weights_save_nm
         self._weights = None
+        self.device = resolve_device(device)
+        self._source_chunk_size = source_chunk_size or (32768 if self.device == "cuda" else 4096)
+        self._target_chunk_size = target_chunk_size or 1024
+        self._mappers = None
+        self._sources = None
 
-    def _gather_correlations(self, X, Y):
-        """
-        Subroutine to gather Pearson correlations between source and targets.
+    def _correlation_batches(self, X, Y, source_cache):
+        dtype = np.result_type(X.dtype, Y.dtype)
+        if dtype.kind not in "fc":
+            dtype = np.dtype(np.float64)
+        elif X.dtype.kind not in "fc" or Y.dtype.kind not in "fc":
+            # NumPy normalizes integer inputs as float64 before promotion.
+            dtype = np.result_type(dtype, np.float64)
+        use_cuda = self.device == "cuda" and dtype in (np.float32, np.float64)
+        source_chunk = min(X.shape[1], self._source_chunk_size)
+        target_chunk = self._target_chunk_size
+        if not self._identity:
+            # An exact percentile needs all source correlations for each target.
+            target_chunk = min(target_chunk, max(1, (64 << 20) // (X.shape[1] * dtype.itemsize)))
+        with array_context("cuda" if use_cuda else "cpu") as xp:
+            device = xp.cuda.current_device() if use_cuda else None
+            cache_key = (device, dtype)
+            as_array = (lambda array: xp.as_tensor(array, device="cuda")) if use_cuda else np.asarray
+            source = source_cache.get(cache_key) if source_cache is not None else None
+            if source is None:
+                source = as_array(_normalize(X).astype(dtype, copy=False))
+                if source_cache is not None:
+                    source_cache[cache_key] = source
+            for start in range(0, Y.shape[1], target_chunk):
+                target = as_array(_normalize(Y[:, start:start + target_chunk]).astype(dtype, copy=False))
+                result = (_best_sources(source, target, source_chunk, xp) if self._identity
+                          else target.T @ source)
+                yield result.cpu().numpy() if use_cuda else result
 
-        Updates:
-            self._corrs : (numpy.ndarray) of dimensions (source, targets). Entry ij
-                          is the correlation between the column i in the source
-                          features and column j in the targets.
-        """
-        assert X.ndim == Y.ndim == 2
-        assert X.shape[0] == Y.shape[0]
-        assert self._n_targets is not None
-
-        # First, remove column means
-        X_ = X - X.mean(axis=0)
-        Y_ = Y - Y.mean(axis=0)
-
-        # Second, normalize each column vector to norm 1
-        X_ = X_ / np.linalg.norm(X_, axis=0)
-        Y_ = Y_ / np.linalg.norm(Y_, axis=0)
-
-        # Now compute dot product = Pearson correlation
-        self._corrs = np.dot(X_.T, Y_)  # (source, target)
-
-    def fit(self, X, Y):
-        """
-        Performs the percentile based fitting procedure.
-
-        Inputs:
-            X : (numpy.ndarray) of dimensions (num_samples, num_features)
-            Y : (numpy.ndarray) of dimensions (num_samples, num_targets)
-            M : (numpy.ndarray) of dimensions (num_samples, num_samples) of pairwise distances for negative EMD metric.
-        """
-        assert (
-            X.shape[0] == Y.shape[0]
-        ), f"Source and target sample dimension do not match: {X.shape} and {Y.shape}"
-
-        # If target is a one-dimensional vector, make it into a column vector
+    def fit(self, X, Y, *, source_cache=None):
+        """Fit on matched training rows. A source cache is reusable within one fit design."""
+        X, Y = np.asarray(X), np.asarray(Y)
         if Y.ndim == 1:
-            Y = Y[:, np.newaxis]
-
-        assert X.ndim == 2
-        assert Y.ndim == 2
-        self._n_source = X.shape[1]
-        self._n_targets = Y.shape[1]
-
-        self._gather_correlations(X, Y)
-        assert self._corrs.shape == (self._n_source, self._n_targets)
-
-        # For each target neuron, find the source feature that maximally
-        # correlates with it.
-        self._weights = list()
-        self._mappers = list()
-        self._num_source_units = list()
-        for i in range(self._n_targets):
-
-            source_idxs = self._get_sources(i)
-            assert source_idxs.shape[0] == self._n_source
-            source_features = X[:, source_idxs]
-            self._num_source_units.append(source_features.shape[-1])
-
-            # If identity mapping, then we only want one source neuron
-            if self._identity:
-                assert source_idxs.sum() >= 1 and source_idxs.ndim == 1
-                best_source_idx = np.argwhere(source_idxs == True).flatten()
-                assert best_source_idx.size >= 1
-                mapper = best_source_idx[
-                    0
-                ]  # We append the best source idx, taking the first one if there are ties
-            else:
-                if source_features.ndim == 1:
-                    source_features = source_features[:, np.newaxis]
-
-                mapper = getattr(lm, self._regression_type)(**self._regression_kwargs)
-                mapper.fit(source_features, Y[:, i][:, np.newaxis])
-
-            self._mappers.append(mapper)
-            if self._weights_save_nm is not None:
-                self._weights.append(mapper.coef_)
+            Y = Y[:, None]
+        assert X.ndim == Y.ndim == 2
+        assert X.shape[0] == Y.shape[0], "Source and target sample dimensions must match."
+        self._n_source, self._n_targets = X.shape[1], Y.shape[1]
+        batches = self._correlation_batches(X, Y, source_cache)
+        if self._identity:
+            self._mappers = (np.concatenate(list(batches)) if self._n_targets
+                             else np.empty(0, dtype=np.intp))
+        else:
+            fallback = np.arange(self._n_source)
+            fallback = np.flatnonzero(fallback >= np.percentile(fallback, self._percentile))
+            self._mappers, self._sources = [], []
+            model = getattr(lm, self._regression_type)
+            for batch in batches:
+                for corrs in batch:
+                    threshold = np.nanpercentile(corrs, self._percentile)
+                    indices = np.flatnonzero(corrs >= threshold)
+                    if not indices.size:
+                        indices = fallback
+                    mapper = model(**self._regression_kwargs)
+                    i = len(self._mappers)
+                    mapper.fit(X[:, indices], Y[:, i:i + 1])
+                    self._mappers.append(mapper)
+                    self._sources.append(indices)
 
         if self._weights_save_nm is not None:
-            # save after fitting
+            weights = self._mappers if self._identity else [m.coef_ for m in self._mappers]
+            if not self._identity and any(w.shape != weights[0].shape for w in weights):
+                packed = np.empty(len(weights), dtype=object)
+                packed[:] = weights
+                weights = packed
+            self._weights = weights
             print(f"Saving weights to {self._weights_save_nm}")
             np.savez(self._weights_save_nm, self._weights)
         self._fitted = True
 
-    def _get_sources(self, target_idx):
-        # Returns array of booleans of length number of sources
-        assert self._corrs.shape == (self._n_source, self._n_targets)
-        corrs = self._corrs[:, target_idx]
-        percentile = np.nanpercentile(corrs, self._percentile)
-        source_idxs = corrs >= percentile
-        if (~source_idxs).all():
-            # In this case, the source corrs were all nan, so nanpercentile returned all False.
-            # This was because on some trials the target neuron can be constant (0) firing rate,
-            # so no source unit is better than any other in that case to subselect from.
-            # Thus, we select the last 1-percentile in terms of rank order of source units.
-            corrs = np.arange(len(corrs))
-            percentile = np.nanpercentile(corrs, self._percentile)
-            source_idxs = corrs >= percentile
-        return source_idxs
-
     def predict(self, X):
-        assert self._n_source is not None, "Fit procedure was not run."
-        assert self._n_targets is not None, "Fit procedure was not run."
-        assert self._mappers is not None, "Fit procedure was not run."
-        assert self._fitted == True, "Fitting failed."
-        assert len(self._mappers) == self._n_targets
-        assert (
-            X.shape[1] == self._n_source
-        ), f"Number of train features ({self._n_source}) does not align with number of test features ({X.shape[1]})"
-
-        n_samples = X.shape[0]
-        preds = np.full((n_samples, self._n_targets), np.nan)
-        for i, mapper in enumerate(self._mappers):
-            if self._identity:
-                assert isinstance(mapper, np.int64)  # mapper contains the source index
-                curr_pred = X[:, mapper]
-            else:
-                source_idxs = self._get_sources(i)  # TODO: Cache source idxs
-                assert source_idxs.shape[0] == X.shape[1]
-                source_features = X[:, source_idxs]
-                assert (
-                    mapper.coef_.shape[-1] == source_features.shape[1]
-                ), f"Linear map takes in {mapper.coef_.shape[-1]} features, not {source_features.shape[1]}."
-                curr_pred = mapper.predict(source_features).flatten()
-
-                assert curr_pred.ndim == 1 and curr_pred.shape[0] == n_samples
-            preds[:, i] = curr_pred
-
-        return preds
+        assert self._fitted, "Fit procedure was not run."
+        X = np.asarray(X)
+        assert X.ndim == 2 and X.shape[1] == self._n_source
+        if not self._n_targets:
+            return np.empty((len(X), 0))
+        if self._identity:
+            return X[:, self._mappers].astype(np.float64, copy=False)
+        return np.column_stack([
+            mapper.predict(X[:, indices]).reshape(-1)
+            for mapper, indices in zip(self._mappers, self._sources)
+        ]).astype(np.float64, copy=False)
