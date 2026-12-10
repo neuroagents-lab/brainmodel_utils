@@ -3,6 +3,7 @@ import xarray as xr
 from scipy.stats import pearsonr, spearmanr, rankdata
 from functools import partial
 from collections import defaultdict
+from inspect import signature
 from scipy.stats import sem
 
 from brainmodel_utils.core.device import cuda_context
@@ -94,19 +95,44 @@ def str_to_metric_func(name):
     return metric_func
 
 
-def _pearson(X, Y, xp):
-    if X.shape[0] == 2:
-        dx, dy = X[1] - X[0], Y[1] - Y[0]
-        undefined = (dx == 0) | (dy == 0) | xp.isnan(dx) | xp.isnan(dy)
-        return xp.where(undefined, float("nan"), xp.sign(dx) * xp.sign(dy))
+_PEARSON_HAS_AXIS = "axis" in signature(pearsonr).parameters
 
-    def normalize(a):
-        centered = a - a.mean(axis=0)
-        max_abs = xp.amax(xp.abs(centered), axis=0)
-        norm = max_abs * xp.linalg.norm(centered / max_abs, axis=0)
-        return centered / norm
 
-    return xp.clip((normalize(X) * normalize(Y)).sum(axis=0), -1.0, 1.0)
+def _scipy_pearson(X, Y):
+    if X.ndim == 1:
+        return pearsonr(X, Y)[0]
+    if _PEARSON_HAS_AXIS:
+        # Contiguous sample vectors preserve the scalar summation order.
+        return pearsonr(np.asfortranarray(X), np.asfortranarray(Y), axis=0)[0]
+    return np.array([pearsonr(x, y)[0] for x, y in zip(X.T, Y.T)])
+
+
+def _cuda_pearson(X, Y):
+    """Batch regular columns on CUDA and defer numerical edge cases to SciPy."""
+    precision = np.finfo(X.dtype)
+    with cuda_context() as torch:
+        def normalize(values):
+            values = torch.as_tensor(np.ascontiguousarray(values), device="cuda")
+            mean = values.mean(dim=0)
+            centered = values - mean
+            scale = centered.abs().amax(dim=0)
+            norm = scale * torch.linalg.vector_norm(centered / scale, dim=0)
+            special = ((values == values[0]).all(dim=0) | ~norm.isfinite()
+                       | (norm < precision.tiny) | (norm < precision.eps ** .75 * mean.abs()))
+            return centered / norm, special
+
+        x, special_x = normalize(X)
+        y, special_y = normalize(Y)
+        r = (x * y).sum(dim=0).clamp(-1, 1)
+        # Spearman–Brown is singular at −1, so use reference rounding near it.
+        special = special_x | special_y | ~r.isfinite() | (r <= -1 + 8 * precision.eps)
+        result = r.masked_fill_(special, float("nan")).cpu().numpy()
+    special = np.isnan(result)
+    if special.any():
+        if X.ndim == 1:
+            return _scipy_pearson(X, Y)
+        result[special] = _scipy_pearson(X[:, special], Y[:, special])
+    return result[()] if X.ndim == 1 else result
 
 
 def column_correlation(X, Y, metric="pearsonr", device="cpu"):
@@ -134,18 +160,9 @@ def column_correlation(X, Y, metric="pearsonr", device="cpu"):
     if dtype.kind in "biu":
         dtype = np.dtype(np.float64)
     X, Y = X.astype(dtype, copy=False), Y.astype(dtype, copy=False)
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        if device == "cuda" and dtype in (np.float16, np.float32, np.float64):
-            with cuda_context() as torch:
-                arrays = [torch.as_tensor(np.ascontiguousarray(a), device=device) for a in (X, Y)]
-                result = _pearson(*arrays, torch).cpu().numpy()
-            # Recover the reference decision at the singularity of Spearman–Brown.
-            near_minus_one = result <= -1 + 8 * np.finfo(dtype).eps
-            if np.any(near_minus_one):
-                result[..., near_minus_one] = _pearson(X[..., near_minus_one], Y[..., near_minus_one], np)
-        else:
-            result = _pearson(X, Y, np)
-    return result[()] if X.ndim == 1 else result
+    if device == "cuda" and X.shape[0] > 2 and dtype in (np.float16, np.float32, np.float64):
+        return _cuda_pearson(X, Y)
+    return _scipy_pearson(X, Y)
 
 
 def concat_dict_sp(

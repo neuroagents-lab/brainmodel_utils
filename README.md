@@ -55,6 +55,7 @@ can access a GPU. Set `device="cpu"` or `device="cuda"` to choose explicitly.
 PyTorch is optional. CUDA accelerates percentile matching, standard dense Ridge
 fits, and batched correlations. Other scikit-learn fits (including PLS,
 Lasso, and ElasticNet) and Spearman ranking use their CPU implementations.
+CPU correlations and ill-conditioned CUDA columns use SciPy's `pearsonr`.
 CUDA shares one device across trial draws. Floating-point rounding can change
 the selected source when two training correlations are nearly tied.
 

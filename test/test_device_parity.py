@@ -8,6 +8,7 @@ from sklearn.cross_decomposition import PLSRegression
 from sklearn.linear_model import Ridge
 
 from brainmodel_utils.metrics.consistency import get_linregress_consistency, prepare_source_halves
+from brainmodel_utils.metrics.utils import column_correlation
 from brainmodel_utils.neural_mappers import PercentileNeuralMap, PipelineNeuralMap
 from brainmodel_utils.neural_mappers import percentile_neural_map
 
@@ -256,6 +257,42 @@ def test_two_sample_pearson_and_integer_source_preserve_signed_scores(device):
                   splits=[{"train": np.arange(2), "test": np.arange(2, 4)}], device=device)
     np.testing.assert_array_equal(result["train"]["r_xy_n_sb"], [[[1.0]]])
     np.testing.assert_array_equal(result["test"]["r_xy_n_sb"], [[[-1.0]]])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype,large,tiny", [(np.float32, 1e37, 1e-39), (np.float64, 1e307, 1e-309)])
+def test_pearson_matches_scipy_at_numeric_edges(device, dtype, large, tiny):
+    x = np.arange(-5, 5, dtype=dtype)
+    varied = np.array([3, 1, 6, 2, 4, 5, 8, 9, 7, 10], dtype=dtype)
+    columns = np.column_stack((np.full(len(x), .12, dtype=dtype),
+                               1 + x * np.finfo(dtype).eps, x * large, x * tiny, x))
+    targets = np.column_stack((varied, varied, varied, varied, -x))
+    with warnings.catch_warnings(record=True) as reference:
+        warnings.simplefilter("always")
+        expected = np.array([pearsonr(a, b)[0] for a, b in zip(columns.T, targets.T)])
+    with warnings.catch_warnings(record=True) as observed:
+        warnings.simplefilter("always")
+        actual = column_correlation(columns, targets, device=device)
+        last = column_correlation(columns[:, -1], targets[:, -1], device=device)
+    required_warnings = {item.category for item in reference if "ConstantInput" in item.category.__name__}
+    assert len(required_warnings) == 2  # Constant and near-constant fixtures both trigger SciPy's checks.
+    assert required_warnings <= {item.category for item in observed}
+    tolerance = 8 * np.finfo(dtype).eps
+    np.testing.assert_allclose(actual, expected, atol=tolerance, rtol=tolerance, equal_nan=True)
+    assert np.ndim(last) == 0
+    # A one-ULP change at -1 can switch the Spearman–Brown denominator to infinity.
+    assert actual[-1] == last == expected[-1]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_two_point_pearson_matches_scipy_with_infinities(device):
+    x = np.array([[0., np.inf, 1., 0.], [np.inf, np.inf, 0., 1.]])
+    y = np.array([[0., 1., 0., 0.], [1., 0., 1., 1.]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = np.array([pearsonr(a, b)[0] for a, b in zip(x.T, y.T)])
+        actual = column_correlation(x, y, device=device)
+    np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize("device", DEVICES)
